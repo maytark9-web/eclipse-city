@@ -14,9 +14,22 @@ android {
         versionName '14'
     }
 
+    signingConfigs {
+        // A fixed debug key, committed on purpose: CI runners generate a random
+        // debug keystore otherwise, and then a new build cannot install over the
+        // previous one. Standard debug credentials, not a secret.
+        debug {
+            storeFile rootProject.file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix ''
+            signingConfig signingConfigs.debug
         }
         release {
             minifyEnabled false
