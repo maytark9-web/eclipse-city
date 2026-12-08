@@ -1,6 +1,6 @@
 /* Eclipse City service worker: the whole game is one HTML file, so it caches
    the shell once and then plays from disk with no network at all. */
-const CACHE = 'eclipse-city-v14-1';
+const CACHE = 'eclipse-city-v15-1';
 const SHELL = [
   './',
   './index.html',
