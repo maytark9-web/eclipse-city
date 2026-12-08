@@ -1,0 +1,36 @@
+{
+  "id": "./",
+  "name": "Eclipse City",
+  "short_name": "Eclipse City",
+  "description": "لعبة عالم مفتوح ثلاثية الأبعاد في المتصفح: عربيات، طيارات، أسلحة، ومدينة كاملة.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#06080d",
+  "theme_color": "#06080d",
+  "categories": ["games", "entertainment"],
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
