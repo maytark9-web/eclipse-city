@@ -5024,6 +5024,548 @@ requestAnimationFrame(tick);
 })();
 </script>
 
+<script>
+/* ===== Eclipse City v8 (build v14) =====
+   muzzle flash · recoil · blood impact · live traffic · day-night cycle · positional gun audio
+   Appended after the v13 game, patching the live globals. No asset, sound-band or control changes. */
+(function () {
+  'use strict';
+  var PI = Math.PI, TAU = PI * 2;
+  var V3 = THREE.Vector3;
+
+  function cl(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function rr(a, b) { return a + Math.random() * (b - a); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function wrapA(a) { return ((a + PI) % TAU + TAU) % TAU - PI; }
+  function mix3(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
+  function css(c) { return 'rgb(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ')'; }
+
+  /* diagnostics surface (used by the headless verification harness) */
+  var DBG = { shots: 0, lastPan: 0, log: [], flashTime: 0.075, bloodLife: 0.9, ready: 0, frames: 0, simT: 0 };
+  window.__v8 = DBG;
+
+  /* ---------------------------------------------------------------- rig helpers */
+  function handGroup() {
+    try { var g = P.e.h.children[0]; if (g && g.userData && g.userData.rig) return g.userData.rig.aR.hand; } catch (e) { }
+    return null;
+  }
+  function gunHolders() {
+    var hp = handGroup(); if (!hp) return [];
+    var out = [], i, c;
+    for (i = 0; i < hp.children.length; i++) { c = hp.children[i]; if (c.userData && c.userData.onHand) out.push(c); }
+    return out;
+  }
+  function baseOf(h) {
+    if (!h.userData.__vb) h.userData.__vb = { p: h.position.clone(), r: h.rotation.clone() };
+    return h.userData.__vb;
+  }
+
+  /* ---------------------------------------------------------------- 1. muzzle flash */
+  function flashTex() {
+    var c = document.createElement('canvas'); c.width = c.height = 128;
+    var g = c.getContext('2d');
+    var rg = g.createRadialGradient(64, 64, 2, 64, 64, 62);
+    rg.addColorStop(0, 'rgba(255,255,240,1)');
+    rg.addColorStop(.18, 'rgba(255,238,170,.98)');
+    rg.addColorStop(.45, 'rgba(255,175,60,.55)');
+    rg.addColorStop(.78, 'rgba(255,110,10,.18)');
+    rg.addColorStop(1, 'rgba(255,90,0,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(64, 64, 62, 0, TAU); g.fill();
+    g.globalCompositeOperation = 'lighter';
+    for (var i = 0; i < 5; i++) {
+      g.save(); g.translate(64, 64); g.rotate(i * PI / 5 + 0.35);
+      var lg = g.createLinearGradient(-60, 0, 60, 0);
+      lg.addColorStop(0, 'rgba(255,200,90,0)');
+      lg.addColorStop(.5, 'rgba(255,242,196,.8)');
+      lg.addColorStop(1, 'rgba(255,200,90,0)');
+      g.fillStyle = lg; g.fillRect(-60, -3.4, 120, 6.8); g.restore();
+    }
+    var t = new THREE.CanvasTexture(c); t.encoding = THREE.sRGBEncoding; return t;
+  }
+  var FL_TEX = flashTex();
+  var FLS = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: FL_TEX, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false,
+    opacity: 0, fog: false
+  }));
+  FLS.visible = false; FLS.renderOrder = 4; sc.add(FLS);
+  var FLP = new THREE.PointLight(0xffb060, 0, 15, 2); sc.add(FLP);   /* added once, so shaders are built with it */
+  var fl = { t: 0, dur: 0.075 };
+  var mz = new V3();
+
+  function muzzlePos(out) {
+    var hp = handGroup();
+    if (hp) hp.getWorldPosition(out); else out.set(P.x, 1.25, P.z);
+    if (out.y < 1.0) out.y = 1.0;
+    out.x += Math.sin(S.yaw) * 0.52;
+    out.z += Math.cos(S.yaw) * 0.52;
+    out.y += 0.02;
+    return out;
+  }
+  function fireFlash(x, y, z, scale) {
+    if (x === undefined || x === null) muzzlePos(mz); else mz.set(x, y, z);
+    FLS.position.copy(mz);
+    FLS.material.rotation = Math.random() * TAU;
+    var s = scale || 1;
+    FLS.scale.set(0.9 * s, 0.9 * s, 1);
+    FLS.material.opacity = 1;
+    FLS.visible = true;
+    FLP.position.copy(mz);
+    FLP.intensity = 5 * s;
+    fl.t = DBG.flashTime; fl.dur = DBG.flashTime;
+  }
+  function stepFlash(dt) {
+    if (fl.t <= 0) return;
+    fl.t -= dt;
+    var k = fl.t > 0 ? fl.t / fl.dur : 0;
+    FLS.material.opacity = k;
+    FLS.scale.multiplyScalar(1 + dt * 2.2);
+    FLP.intensity = 5 * k * k;
+    if (fl.t <= 0) { fl.t = 0; FLS.visible = false; FLS.material.opacity = 0; FLP.intensity = 0; }
+    else { muzzlePos(mz); FLS.position.copy(mz); FLP.position.copy(mz); }
+  }
+
+  /* ---------------------------------------------------------------- 2. recoil */
+  var rc = { p: 0, y: 0, k: 0 };
+  function recoilKick() {
+    var p = S.wep === 2 ? 1.0 : S.wep === 3 ? 0.60 : 0.55;
+    rc.p = cl(rc.p + rr(0.015, 0.028) * p, 0, 0.14);
+    rc.y = cl(rc.y + rr(-0.012, 0.012) * p, -0.06, 0.06);
+    rc.k = cl(rc.k + 0.075 * p, 0, 0.4);
+    DBG.recoil = { p: rc.p, y: rc.y, k: rc.k };
+  }
+  function stepRecoil(dt) {
+    var d = Math.exp(-11 * dt);
+    rc.p *= d; rc.y *= d; rc.k *= d;
+    if (rc.p < 1e-4) rc.p = 0;
+    if (rc.y < 1e-4 && rc.y > -1e-4) rc.y = 0;
+    if (rc.k < 1e-4) rc.k = 0;
+    /* camera kick (after the base camera has been placed) */
+    if (rc.p > 0 || rc.y !== 0) { cam.rotateX(rc.p); cam.rotateY(rc.y); }
+    /* weapon kick + recovery */
+    var hs = gunHolders(), i, h, b;
+    for (i = 0; i < hs.length; i++) {
+      h = hs[i]; b = baseOf(h);
+      if (rc.k <= 0) {
+        if (h.position.x !== b.p.x || h.position.y !== b.p.y || h.rotation.x !== b.r.x) {
+          h.position.copy(b.p); h.rotation.copy(b.r);
+        }
+        continue;
+      }
+      h.position.set(b.p.x, b.p.y - rc.k * 0.14, b.p.z);
+      h.rotation.set(b.r.x - rc.k * 1.6, b.r.y, b.r.z);
+    }
+    DBG.recoil = { p: rc.p, y: rc.y, k: rc.k };
+  }
+
+  /* ---------------------------------------------------------------- 3. blood impact */
+  function blobTex() {
+    var c = document.createElement('canvas'); c.width = c.height = 32;
+    var g = c.getContext('2d');
+    var rg = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+    rg.addColorStop(0, 'rgba(255,255,255,1)');
+    rg.addColorStop(.45, 'rgba(255,255,255,.85)');
+    rg.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(16, 16, 16, 0, TAU); g.fill();
+    return new THREE.CanvasTexture(c);
+  }
+  var BMAX = 720;
+  var bpos = new Float32Array(BMAX * 3), bvel = new Float32Array(BMAX * 3);
+  var blife = new Float32Array(BMAX), bmax = new Float32Array(BMAX), bsize = new Float32Array(BMAX);
+  var bNext = 0, bActive = 0, bAlive = 0;
+  for (var bi = 0; bi < BMAX; bi++) { bpos[bi * 3 + 1] = -999; bmax[bi] = 1; }
+  var bgeo = new THREE.BufferGeometry();
+  bgeo.setAttribute('position', new THREE.BufferAttribute(bpos, 3));
+  bgeo.setAttribute('aLife', new THREE.BufferAttribute(blife, 1));
+  bgeo.setAttribute('aSize', new THREE.BufferAttribute(bsize, 1));
+  var bmat = new THREE.ShaderMaterial({
+    uniforms: { map: { value: blobTex() }, uS: { value: 420 } },
+    vertexShader:
+      'attribute float aLife;attribute float aSize;uniform float uS;varying float vL;' +
+      'void main(){vL=aLife;vec4 mv=modelViewMatrix*vec4(position,1.0);' +
+      'gl_PointSize=min(aSize*(520.0/max(0.6,-mv.z)),90.0);gl_Position=projectionMatrix*mv;}',
+    fragmentShader:
+      'uniform sampler2D map;varying float vL;' +
+      'void main(){vec4 t=texture2D(map,gl_PointCoord);' +
+      'gl_FragColor=vec4(mix(vec3(0.28,0.0,0.0),vec3(0.78,0.06,0.04),vL),t.a*vL*0.95);}',
+    transparent: true, depthWrite: false, depthTest: true
+  });
+  var bpoints = new THREE.Points(bgeo, bmat);
+  bpoints.frustumCulled = false; bpoints.renderOrder = 3; sc.add(bpoints);
+
+  function bloodBurst(x, y, z, dx, dz, n, pw) {
+    n = n || 10; pw = pw || 1;
+    for (var i = 0; i < n; i++) {
+      var k = bNext = (bNext + 1) % BMAX, i3 = k * 3;
+      bpos[i3] = x + rr(-.12, .12);
+      bpos[i3 + 1] = y + rr(-.18, .18);
+      bpos[i3 + 2] = z + rr(-.12, .12);
+      var sp = rr(1.3, 4.6) * pw;
+      bvel[i3] = (dx * rr(.25, 1.1) + rr(-.6, .6)) * sp;
+      bvel[i3 + 1] = rr(.25, 1.15) * sp;
+      bvel[i3 + 2] = (dz * rr(.25, 1.1) + rr(-.6, .6)) * sp;
+      bmax[k] = rr(0.30, 0.75) * (DBG.bloodLife / 0.9);
+      blife[k] = 1; bsize[k] = rr(0.035, 0.085);
+    }
+    bgeo.attributes.position.needsUpdate = true;
+    bgeo.attributes.aLife.needsUpdate = true;
+    bgeo.attributes.aSize.needsUpdate = true;
+    bActive = 1;
+  }
+  var _dsz = new THREE.Vector2();
+  function stepBlood(dt) {
+    if (!bActive) return;
+    ren.getDrawingBufferSize(_dsz); bmat.uniforms.uS.value = _dsz.y * 0.785;
+    var alive = 0;
+    for (var i = 0; i < BMAX; i++) {
+      if (blife[i] <= 0) continue;
+      var i3 = i * 3;
+      bvel[i3 + 1] -= 16 * dt;
+      bpos[i3] += bvel[i3] * dt;
+      bpos[i3 + 1] += bvel[i3 + 1] * dt;
+      bpos[i3 + 2] += bvel[i3 + 2] * dt;
+      if (bpos[i3 + 1] < 0.03) { bpos[i3 + 1] = 0.03; bvel[i3] *= .35; bvel[i3 + 2] *= .35; bvel[i3 + 1] = 0; }
+      blife[i] -= dt / bmax[i];
+      if (blife[i] <= 0) { blife[i] = 0; bpos[i3 + 1] = -999; }
+      else alive++;
+    }
+    bgeo.attributes.position.needsUpdate = true;
+    bgeo.attributes.aLife.needsUpdate = true;
+    bAlive = alive;
+    if (!alive) bActive = 0;
+  }
+
+  /* ---------------------------------------------------------------- 4. traffic */
+  var GRID = 60, EDGE = 4, LANE = 3.6, TP = new V3();
+  /* heading +z -> right hand side is -x ; heading +x -> right hand side is +z */
+  function laneX(i, dir) { return GRID * i + (dir > 0 ? -LANE : LANE); }
+  function laneZ(j, dir) { return GRID * j + (dir > 0 ? LANE : -LANE); }
+  function tgtPoint(a, out) {
+    if (a.ax === 'z') { out.x = laneX(a.road, a.dir); out.z = GRID * a.next; }
+    else { out.x = GRID * a.next; out.z = laneZ(a.road, a.dir); }
+    return out;
+  }
+  function nextLeg(a) {
+    var nx = a.next + a.dir, straight = nx <= EDGE && nx >= -EDGE;
+    if (straight && Math.random() < 0.6) { a.next = nx; return; }
+    var opts = [];
+    if (a.road + 1 <= EDGE) opts.push(1);
+    if (a.road - 1 >= -EDGE) opts.push(-1);
+    var turn = opts.length ? opts[Math.floor(Math.random() * opts.length)] : 1;
+    var oldRoad = a.road, oldNext = a.next;
+    a.ax = a.ax === 'z' ? 'x' : 'z';
+    a.road = oldNext; a.dir = turn; a.next = oldRoad + turn;
+  }
+  function placeTraffic(c, near) {
+    var ax = Math.random() < 0.5 ? 'z' : 'x';
+    var road = Math.round(near ? rr(-2.6, 2.6) : rr(-EDGE, EDGE));
+    road = cl(road, -EDGE, EDGE);
+    var dir = Math.random() < 0.5 ? 1 : -1;
+    var seg = cl(Math.round(rr(-EDGE, EDGE - 1)), -EDGE, EDGE - 1);
+    var along = GRID * seg + rr(6, 54);
+    var nxt = dir > 0 ? seg + 1 : seg;
+    c.ai = { t: 1, ax: ax, road: road, dir: dir, next: nxt };
+    if (ax === 'z') { c.x = laneX(road, dir); c.z = along; c.h = dir > 0 ? 0 : PI; }
+    else { c.z = laneZ(road, dir); c.x = along; c.h = dir > 0 ? PI / 2 : -PI / 2; }
+    c.v = rr(5, 12);
+    c.e.h.position.set(c.x, 0, c.z);
+    c.e.h.rotation.y = c.h;
+  }
+  function trafficStep(c, dt) {
+    var a = c.ai;
+    tgtPoint(a, TP);
+    var dx = TP.x - c.x, dz = TP.z - c.z, d = Math.hypot(dx, dz);
+    if (d < 5) { nextLeg(a); tgtPoint(a, TP); dx = TP.x - c.x; dz = TP.z - c.z; d = Math.hypot(dx, dz) || 1; }
+    var want = Math.atan2(dx, dz), dh = wrapA(want - c.h);
+    var mx = 2.3 * dt;
+    c.h += cl(dh, -mx, mx);
+    var tv = 13.5 * (Math.abs(dh) > 0.5 ? 0.45 : 1);
+    if (S.mode === 'foot' && !S.hide && S.dead <= 0) {
+      var px = P.x - c.x, pz = P.z - c.z, pd = Math.hypot(px, pz);
+      if (pd < 9 && (px * Math.sin(c.h) + pz * Math.cos(c.h)) > 0) tv = Math.min(tv, Math.max(0, (pd - 3.6) * 2.4));
+    }
+    c.v += (tv - c.v) * Math.min(1, 3 * dt);
+    c.x += Math.sin(c.h) * c.v * dt;
+    c.z += Math.cos(c.h) * c.v * dt;
+    if (pushOut(c, 2.2)) { c.v *= -0.2; }
+    c.e.h.position.set(c.x, 0, c.z);
+    c.e.h.rotation.y = c.h;
+  }
+  var _carUpd = carUpd;
+  carUpd = function (c, dt, dr, ix, iy) {
+    if (c.ai && c.ai.t === 1 && !dr) { trafficStep(c, dt); return; }
+    if (c.ai && c.ai.t === 1) c.ai = 0;
+    _carUpd(c, dt, dr, ix, iy);
+  };
+  var seeded = 0;
+  for (var ci = 0; ci < cars.length; ci++) {
+    if (ci % 5 === 0) { cars[ci].ai = 0; continue; }   /* a few stay parked at the kerb */
+    placeTraffic(cars[ci], seeded < 9); seeded++;
+  }
+
+  /* ---------------------------------------------------------------- 5. day / night */
+  S.tod = 0.36;                      /* 0 = midnight, 0.5 = noon */
+  var DAYLEN = 240;                  /* seconds for a full 24h cycle */
+  var hemi = null, fill = null, i2, o2;
+  for (i2 = 0; i2 < sc.children.length; i2++) {
+    o2 = sc.children[i2];
+    if (o2.isHemisphereLight && !hemi) hemi = o2;
+    else if (o2.isDirectionalLight && o2 !== sun && !fill) fill = o2;
+  }
+  var NIGHT = [[10, 16, 40], [18, 28, 58], [34, 46, 76]];
+  var DAY = [[47, 111, 176], [142, 197, 240], [220, 233, 245]];
+  var DUSK = [[38, 42, 92], [178, 104, 86], [250, 178, 112]];
+  var skyLast = -9, dayNow = 1, elNow = 1;
+
+  /* stars */
+  var starPts = [];
+  for (i2 = 0; i2 < 460; i2++) {
+    var u = Math.random() * TAU, vv = Math.acos(rr(-0.02, 1)), R0 = 2500;
+    starPts.push(R0 * Math.sin(vv) * Math.cos(u), R0 * Math.cos(vv), R0 * Math.sin(vv) * Math.sin(u));
+  }
+  var starGeo = new THREE.BufferGeometry();
+  starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPts, 3));
+  var starMat = new THREE.PointsMaterial({
+    color: 0xdfe9ff, size: 45, sizeAttenuation: true, transparent: true,
+    opacity: 0, depthWrite: false, fog: false
+  });
+  var stars = new THREE.Points(starGeo, starMat);
+  stars.frustumCulled = false; sc.add(stars);
+
+  /* moon */
+  function moonTex() {
+    var c = document.createElement('canvas'); c.width = c.height = 128;
+    var g = c.getContext('2d');
+    var rg = g.createRadialGradient(64, 64, 8, 64, 64, 64);
+    rg.addColorStop(0, 'rgba(255,255,245,1)');
+    rg.addColorStop(.55, 'rgba(226,235,255,.9)');
+    rg.addColorStop(.72, 'rgba(180,200,240,.35)');
+    rg.addColorStop(1, 'rgba(140,170,230,0)');
+    g.fillStyle = rg; g.beginPath(); g.arc(64, 64, 64, 0, TAU); g.fill();
+    return new THREE.CanvasTexture(c);
+  }
+  var moonS = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: moonTex(), transparent: true, opacity: 0, depthWrite: false, fog: false
+  }));
+  moonS.scale.set(240, 240, 1); sc.add(moonS);
+
+  var clockEl = null;
+  function ensureClock() {
+    if (clockEl) return clockEl;
+    var hud = document.getElementById('hud');
+    if (!hud) return null;
+    clockEl = document.createElement('div');
+    clockEl.id = 'clk';
+    clockEl.className = 'pl';
+    clockEl.style.cssText = 'left:calc(8px + var(--sl));top:calc(120px + var(--st));padding:4px 9px;font-size:.78rem';
+    hud.appendChild(clockEl);
+    return clockEl;
+  }
+  var clockTxt = '';
+  function stepDay(dt) {
+    S.tod = (S.tod + dt / DAYLEN) % 1;
+    var a = (S.tod - 0.25) * TAU;
+    var el = Math.sin(a), az = Math.cos(a);
+    elNow = el;
+    var day = cl((el + 0.10) / 0.40, 0, 1);
+    var dusk = el > -0.18 ? cl(1 - Math.abs(el) * 3.6, 0, 1) : 0;
+    dayNow = day;
+
+    /* sun */
+    sun.position.set(az * 300, Math.max(el * 300, 40), 120);
+    sun.intensity = 1.35 * day;
+    var sc0 = mix3([255, 138, 61], [255, 243, 224], cl(el * 2.4, 0, 1));
+    sun.color.setRGB(sc0[0] / 255, sc0[1] / 255, sc0[2] / 255);
+
+    /* moon + fill */
+    if (fill) {
+      fill.position.set(-az * 200, Math.max(-el * 260, 50), -90);
+      fill.intensity = 0.05 + 0.20 * day + 0.30 * (1 - day);
+      var fc = mix3([150, 180, 235], [159, 196, 224], day);
+      fill.color.setRGB(fc[0] / 255, fc[1] / 255, fc[2] / 255);
+    }
+    if (hemi) {
+      hemi.intensity = 0.20 + 0.33 * day;
+      var hc = mix3([42, 54, 96], [191, 214, 240], day);
+      hemi.color.setRGB(hc[0] / 255, hc[1] / 255, hc[2] / 255);
+      var hg = mix3([16, 20, 30], [51, 56, 63], day);
+      if (hemi.groundColor) hemi.groundColor.setRGB(hg[0] / 255, hg[1] / 255, hg[2] / 255);
+    }
+    ren.toneMappingExposure = 0.60 + 0.25 * day;
+
+    /* sky gradient + fog, refreshed only when the light has actually moved */
+    var key = Math.round((day * 100 + dusk * 40) * 2) / 2;
+    if (key !== skyLast) {
+      skyLast = key;
+      var base = [mix3(NIGHT[0], DAY[0], day), mix3(NIGHT[1], DAY[1], day), mix3(NIGHT[2], DAY[2], day)];
+      var top = mix3(base[0], DUSK[0], dusk * 0.75);
+      var mid = mix3(base[1], DUSK[1], dusk * 0.8);
+      var bot = mix3(base[2], DUSK[2], dusk * 0.8);
+      var g2 = skyC.getContext('2d');
+      var gr = g2.createLinearGradient(0, 0, 0, 256);
+      gr.addColorStop(0, css(top));
+      gr.addColorStop(.55, css(mid));
+      gr.addColorStop(1, css(bot));
+      g2.fillStyle = gr; g2.fillRect(0, 0, 4, 256);
+      skyT.needsUpdate = true;
+      if (sc.fog) sc.fog.color.setRGB(mid[0] / 255, mid[1] / 255, mid[2] / 255);
+      if (sc.background && sc.background.isColor) sc.background.setRGB(mid[0] / 255, mid[1] / 255, mid[2] / 255);
+    }
+
+    /* night sky extras */
+    var night = 1 - day;
+    starMat.opacity = cl(night * 1.25 - 0.15, 0, 1) * 0.9;
+    stars.visible = starMat.opacity > 0.02;
+    moonS.material.opacity = cl(night * 1.3 - 0.2, 0, 1);
+    moonS.visible = moonS.material.opacity > 0.02;
+    if (moonS.visible) moonS.position.set(-az * 2200, Math.max(-el * 2200, -600), -1100);
+
+    /* clock */
+    var ce = ensureClock();
+    if (ce) {
+      var hh = Math.floor(S.tod * 24), mm = Math.floor((S.tod * 24 - hh) * 60);
+      var icon = el > 0.08 ? '\u2600\ufe0f' : (el > -0.12 ? '\ud83c\udf07' : '\ud83c\udf19');
+      var t2 = icon + ' ' + (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+      if (t2 !== clockTxt) { clockTxt = t2; ce.textContent = t2; }
+    }
+  }
+
+  /* ---------------------------------------------------------------- 6. positional gun audio */
+  var ACX = null, MB = {}, mdec = 0;
+  (function () {
+    var N = window.AudioContext || window.webkitAudioContext;
+    if (!N) return;
+    function W() { var c = new N(); ACX = c; return c; }
+    W.prototype = N.prototype;
+    window.AudioContext = W;
+    window.webkitAudioContext = W;
+  })();
+  function decodeAll() {
+    if (!ACX || mdec) return; mdec = 1;
+    var src = window.__SND || {};
+    Object.keys(src).forEach(function (k) {
+      try {
+        var bin = atob(src[k]), u = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+        ACX.decodeAudioData(u.buffer, function (b) { MB[k] = b; DBG.bufs = Object.keys(MB).length; }, function () { });
+      } catch (e) { }
+    });
+  }
+  function graph(c, buf, vol, rate, pan) {
+    var s = c.createBufferSource();
+    s.buffer = buf;
+    s.playbackRate.value = (rate || 1) * (0.94 + Math.random() * 0.12);
+    var g = c.createGain();
+    g.gain.value = vol === undefined ? 0.6 : vol;
+    s.connect(g);
+    var p = c.createStereoPanner ? c.createStereoPanner() : null;
+    if (p) { p.pan.value = cl(pan, -1, 1); g.connect(p); p.connect(c.destination); }
+    else g.connect(c.destination);
+    s.start(0);
+    return s;
+  }
+  /* keeps the v7 six-layer banding: the layer is chosen by __pick(name, distance) exactly as before,
+     only the stereo placement is added on top */
+  function playPos(name, x, z, vol, rate) {
+    if (!ACX) return 0;
+    if (ACX.state === 'suspended') { try { ACX.resume(); } catch (e) { } }
+    var dx = x - cam.position.x, dz = z - cam.position.z, dl = Math.hypot(dx, dz);
+    var dist = Math.hypot(x - P.x, z - P.z);
+    var k = window.__pick ? window.__pick(name, dist) : name;
+    if (!k) return 0;
+    var b = MB[k] || MB[name];
+    if (!b) return 0;
+    var rx = -Math.cos(S.yaw), rz = Math.sin(S.yaw);   /* camera right vector */
+    var pan = dl > 0.4 ? cl((dx * rx + dz * rz) / dl, -1, 1) : 0;
+    DBG.lastPan = pan;
+    DBG.log.push([name, Math.round(dist), k, +pan.toFixed(2)]);
+    if (DBG.log.length > 40) DBG.log.shift();
+    try { graph(ACX, b, vol, rate, pan * 0.9); } catch (e) { }
+    return pan;
+  }
+  var _shot = window.__playShot;
+  window.__playShot = function (c) {
+    var name = MB.m416 ? 'm416' : (MB.akm ? 'akm' : null);
+    if (!name) { if (_shot) _shot(c); return; }
+    playPos(name, c.x, c.z, 0.8, 0.95 + Math.random() * 0.1);
+    fireFlash(c.x, 1.45, c.z, 0.85);
+  };
+  DBG.playPos = playPos;
+  /* offline probe: renders the same node graph and reports per-channel energy */
+  window.__v8panProbe = function (pan, cb) {
+    if (!ACX) { cb(null); return; }
+    var buf = ACX.createBuffer(1, 4410, 44100), d = buf.getChannelData(0);
+    for (var i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * 0.5;
+    var O = window.OfflineAudioContext;
+    if (!O) { cb(null); return; }
+    var oc = new O(2, 4410, 44100);
+    var s = oc.createBufferSource(); s.buffer = buf;
+    var g = oc.createGain(); g.gain.value = 0.8;
+    s.connect(g);
+    var p = oc.createStereoPanner(); p.pan.value = pan; g.connect(p); p.connect(oc.destination);
+    s.start(0);
+    oc.startRendering().then(function (out) {
+      function rms(ch) { var a = out.getChannelData(ch), t = 0; for (var i = 0; i < a.length; i++) t += a[i] * a[i]; return Math.sqrt(t / a.length); }
+      cb({ pan: pan, L: +rms(0).toFixed(4), R: +rms(1).toFixed(4) });
+    }, function () { cb(null); });
+  };
+
+  /* ---------------------------------------------------------------- frame hook */
+  var _upd = upd;
+  upd = function (dt, t) {
+    _upd(dt, t);
+    if (!S.run) return;
+    if (ACX && !mdec) decodeAll();
+    stepDay(dt);
+    stepFlash(dt);
+    stepRecoil(dt);
+    stepBlood(dt);
+    DBG.ready = 1; DBG.frames++; DBG.simT += dt;
+  };
+
+  var _attack = attack;
+  attack = function () {
+    var b = S.cd;
+    _attack.apply(this, arguments);
+    if (b <= 0 && S.cd > 0 && S.mode === 'foot' && !S.trip && !S.pause) {
+      var w = W[S.wep];
+      if (w && w[4]) { fireFlash(); recoilKick(); DBG.shots++; }
+    }
+  };
+
+  var _hurt = hurt;
+  hurt = function (n, d, kx, kz) {
+    if (!n || n.dead > 0) return _hurt.apply(this, arguments);
+    var hp0 = n.hp;
+    _hurt.apply(this, arguments);
+    if (n.hp < hp0) bloodBurst(n.x, 1.15, n.z, kx || 0, kz || 0, 11, 1);
+  };
+
+  DBG.info = function () {
+    var moving = 0, onGrid = 0, i, c;
+    for (i = 0; i < cars.length; i++) {
+      c = cars[i];
+      if (c.ai && c.ai.t === 1) {
+        moving++;
+        var lane = c.ai.ax === 'z' ? Math.abs(c.x - laneX(c.ai.road, c.ai.dir)) : Math.abs(c.z - laneZ(c.ai.road, c.ai.dir));
+        if (lane < 0.35) onGrid++;
+      }
+    }
+    var alive = 0;
+    for (i = 0; i < BMAX; i++) if (blife[i] > 0) alive++;
+    return {
+      frames: DBG.frames, simT: +DBG.simT.toFixed(2), bloodAlive: alive,
+      tod: +S.tod.toFixed(3), day: +dayNow.toFixed(3), el: +elNow.toFixed(3),
+      shots: DBG.shots, flash: +fl.t.toFixed(3), recoil: { p: +rc.p.toFixed(4), y: +rc.y.toFixed(4), k: +rc.k.toFixed(4) },
+      traffic: moving, trafficOnLane: onGrid, cars: cars.length,
+      pan: +DBG.lastPan.toFixed(3), bufs: Object.keys(MB).length, ac: ACX ? ACX.state : 'none',
+      sunI: +sun.intensity.toFixed(2), exp: +ren.toneMappingExposure.toFixed(2), fog: '#' + sc.fog.color.getHexString()
+    };
+  };
+  DBG.setTod = function (v) { S.tod = v; skyLast = -9; stepDay(0); return S.tod; };
+  DBG.refs = { stars: stars, moonS: moonS, starMat: starMat, hemi: hemi, fill: fill, fl: fl, rc: rc };
+})();
+
+</script>
 <!-- Eclipse City: offline support -->
 <script>
 if ('serviceWorker' in navigator) {
