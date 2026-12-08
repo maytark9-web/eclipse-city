@@ -5566,6 +5566,320 @@ requestAnimationFrame(tick);
 })();
 
 </script>
+<script>
+/* ===== Eclipse City v9 (build v15) =====
+   Playtest fixes: vehicle handling, plane landing + exit, travel guard, map auto-drive guard,
+   touch crouch, minimap, ammo + reload, hit marker, damage direction, camera framing, menu text. */
+(function () {
+  'use strict';
+  var PI = Math.PI, TAU = PI * 2;
+  function cl(v, a, b) { return v < a ? a : v > b ? b : v; }
+  var DBG = window.__v9 = { shots: 0, reloads: 0, hits: 0 };
+
+  /* ---------------- menu text: 5 weapons, not 4 ---------------- */
+  try {
+    var mp = document.querySelector('#menu p');
+    if (mp) mp.textContent = mp.textContent.replace('1-4 أسلحة', '1-5 أسلحة');
+  } catch (e) { }
+
+  /* ---------------- vehicle handling ---------------- */
+  var VMAX = 33, ACC = 13, REV = -9;
+  var _carUpd = carUpd;
+  carUpd = function (c, dt, dr, ix, iy) {
+    if (c.ai && c.ai.t === 1) {
+      if (!dr) return _carUpd.apply(this, arguments);
+      c.ai = 0;
+    }
+    if (!dr) return _carUpd.apply(this, arguments);
+    /* the player's own car: calmer acceleration, real top speed, speed-sensitive steering */
+    var au = S.auto && S.auto.c === c;
+    if (au) autoDrive(c, dt);
+    if (!au) {
+      if (iy > 0) c.v += ACC * dt;
+      else if (iy < 0) c.v += REV * dt;
+      if (K.Space) c.v *= Math.max(0, 1 - 5 * dt);
+      var grip = cl(Math.abs(c.v) / 12, 0, 1);
+      c.h -= ix * 1.55 * dt * grip;
+    }
+    c.v *= 1 - (au ? 0 : (iy ? 0.25 : 1.7)) * dt;
+    c.v = cl(c.v, -12, VMAX);
+    c.x += Math.sin(c.h) * c.v * dt;
+    c.z += Math.cos(c.h) * c.v * dt;
+    if (pushOut(c, 2.3)) c.v *= -0.25;
+    c.e.h.position.set(c.x, 0, c.z);
+    c.e.h.rotation.y = c.h;
+  };
+
+  /* ---------------- plane: flyable, landable, and you can get out ---------------- */
+  var PMAX = 56;
+  var _fly = fly;
+  fly = function (p, dt, ix, iy) {
+    _fly(p, dt, ix, iy);
+    if (p.air && !p._wasAir) { p._wasAir = 1; say('S للهبوط · E تنزل بعد ما تقف'); }
+    if (!p.air) p._wasAir = 0;
+    if (p.air) {
+      if (p.sp > PMAX) p.sp = PMAX;
+      p.y = Math.min(320, p.y);
+    } else {
+      if (iy <= 0.3) p.sp *= Math.exp(-1.1 * dt);   /* brakes on the ground, but never while taking off */
+      if (p.sp < 0.4) p.sp = 0;
+    }
+    if (Math.abs(p.x) > 900 || Math.abs(p.z) > 900) {     /* soft world edge */
+      p.x = cl(p.x, -900, 900); p.z = cl(p.z, -900, 900);
+      if (!p._edge) { p._edge = 1; say('خارج المدينة · لف ورجع'); setTimeout(function () { p._edge = 0; }, 4000); }
+    }
+  };
+
+  /* ---------------- travel: only from the ground, on foot ---------------- */
+  /* the trip plane used to orbit its pickup point for ever and never land:
+     capture it when it is close and low enough */
+  var _tripStep = tripStep;
+  tripStep = function (dt) {
+    var T = S.trip;
+    _tripStep(dt);
+    if (!T || S.trip !== T) return;
+    var p = T.p;
+    if (T.ph === 1) {
+      var d = Math.hypot(T.lx - p.x, T.lz - p.z);
+      if (d < 34 && p.y < 34) {
+        p.x = T.lx; p.z = T.lz; p.y = 0; p.sp = 0; p.pitch = 0; p.air = false;
+        T.ph = 2;
+      }
+    } else if (T.ph === 3) {
+      var D = T.D, dd = Math.hypot(D.x - p.x, D.z - p.z);
+      if (T.t > 5 && dd < 40 && p.y < 60) {
+        p.x = D.x; p.z = D.z; p.y = 0; p.sp = 0; p.pitch = 0; p.air = false;
+        P.x = p.x - Math.cos(p.h) * 5; P.z = p.z + Math.sin(p.h) * 5;
+        S.hide = 0; S.trip = null; say('وصلت ' + D.n + ' ✈️');
+      }
+    }
+  };
+
+  var _startTrip = startTrip;
+  startTrip = function (i) {
+    if (S.mode === 'car') { say('انزل من العربية الأول'); return; }
+    if (S.mode === 'plane') {
+      if (S.plane.air || S.plane.sp > 6) { say('اهبط واستنى الطيارة تقف'); return; }
+      interact();
+      if (S.mode === 'plane') { say('اهبط واستنى الطيارة تقف'); return; }
+    }
+    return _startTrip.apply(this, arguments);
+  };
+
+  /* ---------------- map: do not send the car off without you ---------------- */
+  var _mgo = mgo;
+  mgo = function () {
+    if (S.mode !== 'car') { mmsg('اركب العربية الأول 🚗'); return; }
+    return _mgo.apply(this, arguments);
+  };
+
+  /* ---------------- touch: crouch button ---------------- */
+  (function () {
+    var t = document.getElementById('touch');
+    if (!t || document.getElementById('tC')) return;
+    var b = document.createElement('div');
+    b.className = 'tb'; b.id = 'tC'; b.textContent = '\u2935';
+    b.style.cssText = 'right:calc(168px + var(--sr));bottom:calc(24px + var(--sb));font-size:1.2rem';
+    b.onpointerdown = function (e) { e.preventDefault(); S.crouch = S.crouch === 1 ? 0 : 1; };
+    t.appendChild(b);
+    var c = document.createElement('div');
+    c.className = 'tb'; c.id = 'tR'; c.textContent = '\u21bb';
+    c.style.cssText = 'right:calc(168px + var(--sr));bottom:calc(96px + var(--sb));font-size:1.2rem';
+    c.onpointerdown = function (e) { e.preventDefault(); reloadNow(); };
+    t.appendChild(c);
+  })();
+
+  /* ---------------- ammo + reload ---------------- */
+  var AMMO = {};
+  function magSize(w) { return w === 2 ? 12 : w === 3 ? 30 : w === 4 ? 30 : 0; }
+  var mag = 0, magMax = 0, reloadT = 0, curWep = -1;
+  function syncWep() {
+    if (S.wep === curWep) return;
+    curWep = S.wep;
+    magMax = magSize(curWep);
+    mag = magMax;
+    reloadT = 0;
+    paintAmmo();
+  }
+  function paintAmmo() {
+    var el = document.getElementById('ammo');
+    if (!el) return;
+    if (!magMax) { el.style.display = 'none'; return; }
+    el.style.display = 'block';
+    el.textContent = reloadT > 0 ? '\u21bb ' + reloadT.toFixed(1) + 's' : '\ud83d\udd25 ' + mag + ' / \u221e';
+    el.style.color = reloadT > 0 ? '#fbbf24' : (mag <= magMax * 0.25 ? '#ef4444' : '#e6edf7');
+  }
+  function reloadNow() {
+    syncWep();
+    if (!magMax || reloadT > 0 || mag >= magMax) return;
+    reloadT = curWep === 2 ? 1.3 : 2.0;
+    DBG.reloads++;
+  }
+  var _attack = attack;
+  attack = function () {
+    syncWep();
+    if (reloadT > 0) return;
+    var w = W[S.wep];
+    if (w && w[4] && mag <= 0) { reloadNow(); return; }
+    var b = S.cd;
+    var r = _attack.apply(this, arguments);
+    if (w && w[4] && b <= 0 && S.cd > 0) { mag--; paintAmmo(); DBG.shots++; }
+    return r;
+  };
+  addEventListener('keydown', function (e) {
+    if (e.code === 'KeyR' && S.run && !S.pause) reloadNow();
+  });
+
+  /* ---------------- hit marker ---------------- */
+  var xhEl = document.getElementById('xh'), hmT = 0;
+  var _hurt = hurt;
+  hurt = function (n, d, kx, kz) {
+    var hp0 = n && n.hp;
+    var r = _hurt.apply(this, arguments);
+    if (n && n.hp < hp0) {
+      DBG.hits++;
+      if (xhEl) {
+        xhEl.style.transform = 'scale(1.45)';
+        clearTimeout(hmT);
+        hmT = setTimeout(function () { xhEl.style.transform = ''; }, 90);
+      }
+    }
+    return r;
+  };
+
+  /* ---------------- damage direction ---------------- */
+  var dmgEl = null, prevHp = 100;
+  function ensureDmg() {
+    if (dmgEl) return dmgEl;
+    var hud = document.getElementById('hud');
+    if (!hud) return null;
+    dmgEl = document.createElement('div');
+    dmgEl.id = 'dmgdir';
+    dmgEl.style.cssText = 'position:absolute;left:50%;top:50%;width:0;height:0;pointer-events:none';
+    dmgEl.innerHTML = '<div id="dmgarc" style="position:absolute;left:-16px;top:-92px;width:32px;height:14px;border-radius:8px 8px 0 0;background:linear-gradient(180deg,#ef4444,rgba(239,68,68,0));opacity:0;transition:opacity .3s"></div>';
+    hud.appendChild(dmgEl);
+    return dmgEl;
+  }
+  function hitFrom(x, z) {
+    var el = ensureDmg(); if (!el) return;
+    var arc = document.getElementById('dmgarc');
+    var ang = Math.atan2(x - P.x, z - P.z) - S.yaw;
+    arc.style.transform = 'rotate(' + (-ang * 180 / PI) + 'deg)';
+    arc.style.opacity = '1';
+    clearTimeout(hitFrom.t);
+    hitFrom.t = setTimeout(function () { arc.style.opacity = '0'; }, 700);
+  }
+
+  /* ---------------- minimap ---------------- */
+  var mmC = null, mmX = null, mmT = 0;
+  function ensureMap() {
+    if (mmC) return;
+    var hud = document.getElementById('hud');
+    if (!hud) return;
+    mmC = document.createElement('canvas');
+    mmC.id = 'mm';
+    mmC.width = 128; mmC.height = 128;
+    mmC.style.cssText = 'position:absolute;right:calc(8px + var(--sr));top:calc(52px + var(--st));width:min(96px,17vh);height:min(96px,17vh);border-radius:50%;border:2px solid rgba(255,255,255,.28);background:rgba(6,10,18,.62)';
+    hud.appendChild(mmC);
+    mmX = mmC.getContext('2d');
+  }
+  function drawMini() {
+    ensureMap(); if (!mmX) return;
+    var c = mmX, S2 = 128, k = 0.34, cx = S2 / 2, cy = S2 / 2;
+    var px = S.mode === 'car' && S.car ? S.car.x : S.mode === 'plane' && S.plane ? S.plane.x : P.x;
+    var pz = S.mode === 'car' && S.car ? S.car.z : S.mode === 'plane' && S.plane ? S.plane.z : P.z;
+    c.clearRect(0, 0, S2, S2);
+    c.save(); c.beginPath(); c.arc(cx, cy, S2 / 2 - 1, 0, TAU); c.clip();
+    c.fillStyle = 'rgba(10,16,26,.85)'; c.fillRect(0, 0, S2, S2);
+    var X = function (x) { return cx + (x - px) * k; }, Z = function (z) { return cy + (z - pz) * k; };
+    c.strokeStyle = 'rgba(120,140,175,.55)'; c.lineWidth = 2.2;
+    for (var i = -4; i <= 4; i++) {
+      c.beginPath(); c.moveTo(X(60 * i), 0); c.lineTo(X(60 * i), S2); c.stroke();
+      c.beginPath(); c.moveTo(0, Z(60 * i)); c.lineTo(S2, Z(60 * i)); c.stroke();
+    }
+    c.fillStyle = 'rgba(150,170,205,.5)';
+    for (var b = 0; b < B.length; b++) {
+      var o = B[b], x0 = X(o.x - o.hw), z0 = Z(o.z - o.hd);
+      if (x0 > S2 || z0 > S2 || x0 + o.hw * 2 * k < 0 || z0 + o.hd * 2 * k < 0) continue;
+      c.fillRect(x0, z0, o.hw * 2 * k, o.hd * 2 * k);
+    }
+    c.fillStyle = '#7dd3fc';
+    for (var ci = 0; ci < cars.length; ci++) {
+      var cc = cars[ci]; c.fillRect(X(cc.x) - 1.2, Z(cc.z) - 1.2, 2.4, 2.4);
+    }
+    c.fillStyle = '#ef4444';
+    for (var ni = 0; ni < npcs.length; ni++) {
+      var n = npcs[ni]; if (!n.cop || n.dead > 0) continue;
+      var nx = X(n.x), nz = Z(n.z);
+      if (nx < 0 || nz < 0 || nx > S2 || nz > S2) continue;
+      c.fillRect(nx - 1.6, nz - 1.6, 3.2, 3.2);
+    }
+    if (dest) { c.fillStyle = '#fbbf24'; c.beginPath(); c.arc(X(dest.x), Z(dest.z), 3, 0, TAU); c.fill(); }
+    c.save(); c.translate(cx, cy); c.rotate(-S.yaw);
+    c.fillStyle = '#22d3ee'; c.strokeStyle = '#fff'; c.lineWidth = 1.4;
+    c.beginPath(); c.moveTo(0, -7); c.lineTo(5, 6); c.lineTo(-5, 6); c.closePath(); c.fill(); c.stroke();
+    c.restore();
+    c.restore();
+    c.strokeStyle = 'rgba(255,255,255,.22)'; c.lineWidth = 2;
+    c.beginPath(); c.arc(cx, cy, S2 / 2 - 1, 0, TAU); c.stroke();
+  }
+
+  /* ---------------- HUD: ammo line ---------------- */
+  function ensureAmmo() {
+    if (document.getElementById('ammo')) return;
+    var hud = document.getElementById('hud');
+    if (!hud) return;
+    var d = document.createElement('div');
+    d.id = 'ammo'; d.className = 'pl';
+    d.style.cssText = 'left:calc(8px + var(--sl));top:calc(150px + var(--st));padding:3px 9px;font-size:.78rem;display:none;direction:ltr;unicode-bidi:isolate';
+    hud.appendChild(d);
+  }
+
+  /* ---------------- camera framing: bring the character closer ---------------- */
+  var camTmp = new THREE.Vector3();
+  function frameCamera(dt) {
+    if (S.mode !== 'foot' || S.trip || S.pause) return;
+    var ty = P.y + 1.6;
+    camTmp.set(P.x, ty, P.z);
+    var off = cam.position.clone().sub(camTmp);
+    off.multiplyScalar(5.1 / 7.0);
+    cam.position.copy(camTmp).add(off);
+  }
+
+  /* ---------------- frame hook ---------------- */
+  var _upd = upd;
+  upd = function (dt, t) {
+    _upd(dt, t);
+    if (!S.run) return;
+    ensureAmmo();
+    syncWep();
+    if (reloadT > 0) {
+      reloadT -= dt;
+      if (reloadT <= 0) { reloadT = 0; mag = magMax; }
+      paintAmmo();
+    }
+    frameCamera(dt);
+    if (S.hp < prevHp - 0.5) {
+      var best = null, bd = 1e9;
+      for (var i = 0; i < npcs.length; i++) {
+        var n = npcs[i]; if (!n.cop || n.dead > 0) continue;
+        var d = Math.hypot(n.x - P.x, n.z - P.z);
+        if (d < bd) { bd = d; best = n; }
+      }
+      if (best) hitFrom(best.x, best.z);
+    }
+    prevHp = S.hp;
+    mmT -= dt;
+    if (mmT <= 0) { mmT = 0.2; drawMini(); }
+  };
+
+  DBG.info = function () {
+    return { mag: mag, magMax: magMax, reload: +reloadT.toFixed(2), shots: DBG.shots, hits: DBG.hits, reloads: DBG.reloads, vmax: VMAX };
+  };
+  DBG.reload = reloadNow;
+})();
+
+</script>
 <!-- Eclipse City: offline support, and pick up a new build as soon as it lands -->
 <script>
 if ('serviceWorker' in navigator) {
