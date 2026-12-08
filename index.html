@@ -5566,9 +5566,14 @@ requestAnimationFrame(tick);
 })();
 
 </script>
-<!-- Eclipse City: offline support -->
+<!-- Eclipse City: offline support, and pick up a new build as soon as it lands -->
 <script>
 if ('serviceWorker' in navigator) {
+  var ecHadController = !!navigator.serviceWorker.controller;
+  var ecReloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', function () {
+    if (ecHadController && !ecReloaded) { ecReloaded = true; location.reload(); }
+  });
   window.addEventListener('load', function () {
     navigator.serviceWorker.register('sw.js').catch(function () {});
   });
